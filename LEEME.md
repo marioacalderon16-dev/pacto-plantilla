@@ -4,7 +4,7 @@ Plantilla mínima: Pacto (`pacto.py`) y su servidor MCP (`pacto_mcp.py`), sin de
 
 ## Empezar
 
-    npx degit tu-usuario/pacto-plantilla mi-proyecto
+    npx degit marioacalderon16-dev/pacto-plantilla mi-proyecto
     cd mi-proyecto
     python3 pacto.py . -i
 
