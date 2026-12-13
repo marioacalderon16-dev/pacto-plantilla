@@ -1,0 +1,4 @@
+*.datos
+*.datos-*
+__pycache__/
+.DS_Store

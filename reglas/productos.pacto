@@ -1,0 +1,9 @@
+acuerdo productos:
+    siempre producto.nombre es único
+    si no: "ya hay un producto con ese nombre"
+
+    siempre cada producto.stock >= 0
+    si no: "no hay stock suficiente"
+
+    siempre cada producto.precio >= 0
+    si no: "el precio no puede ser negativo"

@@ -1,0 +1,5 @@
+suceso vender(p: producto, n: numero):
+    p.stock -= n
+
+suceso reponer(p: producto, n: numero):
+    p.stock += n

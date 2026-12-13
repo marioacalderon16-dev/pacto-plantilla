@@ -1,0 +1,6 @@
+# Punto de partida del programa.
+usar "modelos"
+usar "reglas"
+usar "acciones"
+
+memoria "datos.datos"
