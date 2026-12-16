@@ -9,7 +9,8 @@ Uso:
     python3 pacto.py carpeta --servidor   lo atiende como API web (ver "modo servidor")
         opciones: --puerto N (o la variable PORT; 8000), --anfitrion H (127.0.0.1;
         0.0.0.0 para recibir desde afuera), --estaticos carpeta (la página web construida),
-        --origen URL (permite llamadas desde esa página, ej. http://localhost:4321)
+        --origen URL[,URL...] (o PACTO_ORIGEN; permite llamadas desde esas páginas,
+        ej. http://localhost:4321 o https://localhost,capacitor://localhost)
     python3 pacto.py --version            dice qué versión de Pacto es (la fecha del cambio)
     python3 pacto.py carpeta --esquema    solo carga el programa y da en JSON lo que tiene
         (para el editor: no ejecuta órdenes ni abre la memoria)
@@ -70,7 +71,7 @@ import uuid
 
 # La versión de este pacto.py: la fecha del cambio. Cada proyecto tiene su propia copia de
 # pacto.py, y así se sabe cuál lleva (python3 pacto.py --version). Se cambia al cambiar pacto.py.
-VERSION = "2026.12.10"
+VERSION = "2026.12.15"
 
 # Palabras de Pacto y su equivalente interno
 PALABRAS = {
@@ -3174,6 +3175,8 @@ class Pacto:
         usuarios = [t for t, m in self.tipos.items() if m["secretos"]]
         actor = ("hecho", usuarios[0]) if len(usuarios) == 1 else None
         self._tipos_dato = {}
+        self._tipos_por_uso = {}  # (tipo, dato) -> lo que piden las reglas que lo usan (False: no se sabe)
+        self._nodos_de_dato = {}  # id(nodo tipo.dato) -> (tipo, dato), mientras se revisa
         casos = self._casos_para_tipos(actor)
         # Los cálculos dependen unos de otros: se deduce hasta que nada cambie, sin errores
         for _ in range(len(self.derivados) + 1):
@@ -3194,6 +3197,75 @@ class Pacto:
             if t is not None and t not in ("fecha", "momento"):
                 raise ErrorPacto(f"línea {x.linea}: en «{x.texto()}», lo que llega debe ser una fecha o un "
                                  f"momento, y «{x.momento}» es {_DESCRIBIR_T(t)}")
+        self._nodos_de_dato = None
+
+    def _anotar_uso(self, nodo, esperado):
+        """Un dato sin tipo conocido que una regla usa como número, fecha... (sumar(movimiento.monto),
+        cotizacion.momento <= ahora): al crear o cambiar, ese dato debe ser de esa clase. Si dos
+        reglas piden cosas distintas, no se sabe y no se revisa."""
+        marcas = getattr(self, "_nodos_de_dato", None)
+        clave = marcas.get(id(nodo)) if marcas else None
+        if clave is None or clave in self._tipos_dato:
+            return
+        previo = self._tipos_por_uso.get(clave)
+        self._tipos_por_uso[clave] = esperado if previo in (None, esperado) else False
+
+    def _uso_en_operacion(self, op, a, ta, b, tb):
+        for x, tx, ty in ((a, ta, tb), (b, tb, ta)):
+            if tx is not None or ty is None:
+                continue
+            if op in ("<", "<=", ">", ">=") and ty in ("numero", "fecha", "momento", "texto"):
+                self._anotar_uso(x, ty)
+            elif op in ("+", "-", "*", "/", "//") and ty == "numero":
+                self._anotar_uso(x, "numero")
+            elif op == "+" and ty == "texto":
+                self._anotar_uso(x, "texto")
+
+    def _clase_esperada(self, tipo, dato):
+        """(clase, de dónde sale) de un dato que no es un cálculo, o (None, None) si no se sabe."""
+        if tipo not in self.tipos or dato in self.tipos or (tipo, dato) in getattr(self, "_tipos_dato", {}):
+            return None, None
+        uso = getattr(self, "_tipos_por_uso", {}).get((tipo, dato))
+        if uso:
+            return uso, "uso"
+        try:
+            t = self._tipo_del_dato(tipo, dato)
+        except ErrorPacto:
+            return None, None
+        return (t, "molde") if isinstance(t, str) else (None, None)
+
+    _ENCAJA = {
+        "numero": lambda v: isinstance(v, (int, float)),
+        "texto": lambda v: isinstance(v, str),
+        "sino": lambda v: isinstance(v, bool),
+        "fecha": lambda v: isinstance(v, dt.date) and not isinstance(v, dt.datetime),
+        "momento": lambda v: isinstance(v, dt.datetime),
+        "dias": lambda v: isinstance(v, dt.timedelta),
+        "lista": lambda v: isinstance(v, list),
+    }
+
+    def _revisar_valor(self, tipo, nombre, dato, v):
+        """Al crear o cambiar: un valor que no es de la clase que el dato lleva da un error claro
+        antes de revisar permisos y reglas (si no, fallaría después, al calcular, con un mensaje
+        que no dice qué estaba mal). Por el valor por defecto solo se rechaza un hecho (un suceso
+        puede poner otra clase de valor a propósito); por lo que piden las reglas, cualquier valor
+        que las haría fallar. Su valor por defecto siempre vale."""
+        if v is None or isinstance(v, Secreto):
+            return
+        clase, origen = self._clase_esperada(tipo, dato)
+        encaja = self._ENCAJA.get(clase)
+        if encaja is None or encaja(v):
+            return
+        if origen == "molde" and not isinstance(v, Objeto):
+            return
+        defectos = self.tipos[tipo]["defectos"]
+        if dato in defectos and _mismo_valor(v, defectos[dato]):
+            return
+        if isinstance(v, Objeto):
+            es = f"{v._nombre} es un hecho" + (f" (de tipo {v._tipo})" if v._tipo else "")
+        else:
+            es = f"{formato(v)} es {_DESCRIBIR_T(t) if (t := self._tipo_de_valor(v)) else 'otra cosa'}"
+        raise ErrorPacto(f"{nombre}.{dato} debe ser {_DESCRIBIR[clase]}, y {es}")
 
     def _casos_para_tipos(self, actor):
         """[(expresión, línea, nombres locales con su tipo, como se escribió)] de todo el programa."""
@@ -3347,7 +3419,10 @@ class Pacto:
                     pista = f' ¿Quisiste decir "{cerca[0]}"?' if cerca else ""
                     self._falla(ctx, f'{quien} no tiene el dato "{k}".{pista}')
                     return None
-                return self._tipo_del_dato(de, k)
+                t = self._tipo_del_dato(de, k)
+                if t is None and base[0] == "hecho" and getattr(self, "_nodos_de_dato", None) is not None:
+                    self._nodos_de_dato[id(nodo)] = (de, k)
+                return t
             self._falla(ctx, f"{_escrito(nodo[1])} es {_DESCRIBIR[base]}: no tiene datos (no tiene «{k}»)")
             return None
         if clase in ("bin", "comparar"):
@@ -3405,6 +3480,8 @@ class Pacto:
                 self._tipo_nodo(nodo[-2], dentro, ctx)
             if clase == "sumar":
                 t = self._tipo_nodo(nodo[2], dentro, ctx)
+                if t is None:
+                    self._anotar_uso(nodo[2], "numero")
                 if t is not None and t not in ("numero", "sino"):
                     self._falla(ctx, f"sumar solo suma números, y {_escrito(nodo[2])} es {_DESCRIBIR_T(t)}")
             return "numero"
@@ -3413,6 +3490,7 @@ class Pacto:
     def _operar(self, op, a, ta, b, tb, ctx):
         """El tipo de "a op b", o un error si con esos tipos no se puede (se prueba con un valor de
         muestra de cada tipo: lo mismo que pasaría al calcular)."""
+        self._uso_en_operacion(op, a, ta, b, tb)
         if ta is None or tb is None:
             return None
         if op == "%" and ta == "texto":
@@ -4785,12 +4863,20 @@ class Pacto:
             self._grupos, self._grupos_por_tipo = {}, {}
             self._rangos, self._rangos_por_tipo = {}, {}
         for _ in range(50):
-            hubo_cambio = False
+            # Como en _derivados_cambiados: un cálculo escrito antes que el dato que lee (un total
+            # que suma inversion.valor de una inversión recién creada) falla en esta vuelta y se
+            # reintenta en la siguiente; el error sale solo si una vuelta no cambió nada.
+            hubo_cambio, primer_error = False, None
             for di, der in enumerate(self.derivados):
                 for obj, local in self._objetivos(der):
-                    if self._calcular(di, obj, local, recordar):
-                        hubo_cambio = True
+                    try:
+                        if self._calcular(di, obj, local, recordar):
+                            hubo_cambio = True
+                    except Exception as e:
+                        primer_error = primer_error or e
             if not hubo_cambio:
+                if primer_error is not None:
+                    raise primer_error
                 return
         raise ErrorPacto("los acuerdos se cambian entre sí sin parar (hay un ciclo)")
 
@@ -4823,10 +4909,24 @@ class Pacto:
                 return
             orden = sorted(pendientes, key=lambda c: (c[1], self.hechos[c[2]]._orden))
             pendientes = set()
-            for _, di, n in orden:
+            # Se calcula en el orden de las líneas, que no siempre es el de las dependencias: un
+            # total escrito antes que el dato que suma puede leer un hecho recién creado que aún
+            # no tiene ese dato. Lo que falla se reintenta en la vuelta siguiente, ya con lo demás
+            # al día; el error solo sale si en una vuelta ningún cálculo avanzó.
+            fallidos, primer_error = [], None
+            for c in orden:
+                _, di, n = c
                 obj = self.hechos[n]
                 local = {self.derivados[di].objetivo[0]: obj} if obj._tipo else None
-                self._calcular(di, obj, local, True)
+                try:
+                    self._calcular(di, obj, local, True)
+                except Exception as e:
+                    fallidos.append(c)
+                    primer_error = primer_error or e
+            if fallidos:
+                if len(fallidos) == len(orden):
+                    raise primer_error
+                pendientes.update(fallidos)
         raise ErrorPacto("los acuerdos se cambian entre sí sin parar (hay un ciclo)")
 
     @staticmethod
@@ -6827,6 +6927,7 @@ class Pacto:
             for k in datos:
                 if k not in t["campos"]:
                     raise ErrorPacto(f'un {tipo} no tiene el dato "{k}"')
+                self._revisar_valor(tipo, nombre, k, datos[k])
             faltan = [c for c in t["campos"] if c not in datos and c not in t["defectos"] and c not in t["secretos"]]
             if faltan:
                 raise ErrorPacto(f"falta: {', '.join(faltan)}")
@@ -6841,6 +6942,9 @@ class Pacto:
             molde = self.tipos.get(tipo)
             if molde is None:
                 return {}
+            for k, v in datos.items():  # antes que los permisos: si no, fallarían al compararlo
+                if k in molde["campos"]:
+                    self._revisar_valor(tipo, nombre, k, v)
             obj = Objeto(nombre, tipo, molde["permitidos"], molde["secretos"])
             for c in molde["campos"]:
                 if c in datos or c in molde["defectos"]:
@@ -6885,6 +6989,8 @@ class Pacto:
                     raise ErrorPacto(f'"{nombre}.{campo}" lo calcula un acuerdo; no se puede cambiar a mano')
                 if obj._tipo is None and campo not in obj._campos:
                     raise ErrorPacto(f'"{nombre}" no tiene el dato "{campo}"')
+                if obj._tipo:
+                    self._revisar_valor(obj._tipo, nombre, campo, valor)
                 setattr(obj, campo, valor)
         # Cada dato revisa su propio permiso ("cambiar zona.tarifa"); deben cumplirse todos
         permisos = []
@@ -8543,6 +8649,9 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
     import threading
     from collections import deque
     from urllib.parse import parse_qs, unquote, urlparse
+    # Una o varias direcciones separadas por comas (una app móvil con Capacitor llama desde
+    # https://localhost en Android y capacitor://localhost en iOS). Se responde con la que pidió.
+    origenes = {o.strip().rstrip("/") for o in (origen or "").split(",") if o.strip()}
 
     import secrets
 
@@ -8789,6 +8898,11 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
         server_version = "Pacto"
         timeout = espera  # una conexión lenta no congela el servidor para siempre
 
+        def _origen_permitido(self):
+            """La dirección de la página que llama, si está entre las de --origen; si no, None."""
+            pedido = (self.headers.get("Origin") or "").strip().rstrip("/")
+            return pedido if pedido in origenes else None
+
         def _direccion(self):
             """La dirección del visitante. Detrás de un proxy, la que el proxy dice."""
             if detras_de_proxy:
@@ -8807,8 +8921,10 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
             self.send_header("Content-Type", tipo)
             self.send_header("Content-Length", str(len(cuerpo)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            if origen:
-                self.send_header("Access-Control-Allow-Origin", origen)
+            if origenes:
+                self.send_header("Vary", "Origin")
+            if self._origen_permitido():
+                self.send_header("Access-Control-Allow-Origin", self._origen_permitido())
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.end_headers()
@@ -9033,8 +9149,10 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("X-Accel-Buffering", "no")  # que los proxys no las guarden
-                if origen:
-                    self.send_header("Access-Control-Allow-Origin", origen)
+                if origenes:
+                    self.send_header("Vary", "Origin")
+                if self._origen_permitido():
+                    self.send_header("Access-Control-Allow-Origin", self._origen_permitido())
                 self.end_headers()
                 self.close_connection = True
                 self._evento(None, "hola", {"usuario": usuario or None, "ultimo": ultimo})
@@ -9519,7 +9637,7 @@ def principal():
     puerto = _opcion(args, "--puerto", os.environ.get("PORT", "8000"))
     anfitrion = _opcion(args, "--anfitrion", os.environ.get("PACTO_ANFITRION", "127.0.0.1"))
     estaticos = _opcion(args, "--estaticos")
-    origen = _opcion(args, "--origen")
+    origen = _opcion(args, "--origen", os.environ.get("PACTO_ORIGEN"))
     if len(args) != 1:
         print(__doc__)
         sys.exit(1)
