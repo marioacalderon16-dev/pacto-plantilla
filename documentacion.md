@@ -1,6 +1,6 @@
 # Documentación de Pacto
 
-> Actualizada el 10 de diciembre de 2026. Describe Pacto 2026.12.10 (`python3 pacto.py --version`).
+> Actualizada el 17 de diciembre de 2026. Describe Pacto 2026.12.17 (`python3 pacto.py --version`).
 
 Pacto es un lenguaje en español donde **no escribes pasos**. Declaras **qué debe ser siempre cierto**, y Pacto lo vigila.
 
