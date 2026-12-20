@@ -71,7 +71,7 @@ import uuid
 
 # La versión de este pacto.py: la fecha del cambio. Cada proyecto tiene su propia copia de
 # pacto.py, y así se sabe cuál lleva (python3 pacto.py --version). Se cambia al cambiar pacto.py.
-VERSION = "2026.12.15"
+VERSION = "2026.12.17"
 
 # Palabras de Pacto y su equivalente interno
 PALABRAS = {
@@ -1760,6 +1760,11 @@ class Pacto:
         self.reglas_de_aviso = []  # "avisar ... cuando ...: texto"
         self.envios = {}           # tipo -> (variable de entorno, línea, acuerdo): "enviar avisos de tipo a VARIABLE"
         self._salidas = []         # envíos pendientes (bandeja de salida), en orden
+        # Código al entrar: "entrar pide código [cuando condición]" -> (condición o None, línea, acuerdo);
+        # "el código de entrada vence en N minutos"; "enviar códigos de entrada a VARIABLE" -> (variable, línea)
+        self.codigo_entrada = None
+        self.codigo_minutos = 5
+        self.codigo_envio = None
         self._salidas_nuevas = []  # los de esta orden: se guardan en su misma transacción
         self.buzon = []            # los últimos avisos enviados (en memoria; n° creciente)
         self._n_aviso = 0
@@ -3010,6 +3015,14 @@ class Pacto:
                 raise ErrorPacto(f'línea {x.linea}: no existe el tipo "{x.tipo}"')
             if x.dato not in self.tipos[x.tipo]["campos"]:
                 raise ErrorPacto(f'línea {x.linea}: un {x.tipo} no tiene el dato "{x.dato}"')
+        if self.codigo_entrada and not self.codigo_envio:
+            raise ErrorPacto(f'línea {self.codigo_entrada[1]}: "entrar pide código" necesita decir a dónde se '
+                             f'envía: "enviar códigos de entrada a VARIABLE" (la dirección va en esa variable)')
+        if self.codigo_envio and not self.codigo_entrada:
+            raise ErrorPacto(f'línea {self.codigo_envio[1]}: falta "entrar pide código [cuando condición]"')
+        if self.codigo_entrada and not any(molde["secretos"] for molde in self.tipos.values()):
+            raise ErrorPacto(f'línea {self.codigo_entrada[1]}: "entrar pide código" necesita un tipo con clave '
+                             f'(un dato "secreta")')
         for tipo, (_, linea, _) in self.envios.items():
             if tipo not in self.tipos:
                 cerca = difflib.get_close_matches(tipo, list(self.tipos), n=1, cutoff=0.6)
@@ -3947,6 +3960,19 @@ class Pacto:
             elif m2 := re.fullmatch(r"(\w+)\.(\w+)\s+empieza en\s+(.+)", t2):
                 valores = [self.evaluar(v.strip(), n2) for v in _separar_comas(m2.group(3))]
                 self._iniciales.setdefault((m2.group(1), m2.group(2)), []).extend(valores)
+                ultima = None
+            elif m2 := re.fullmatch(r"entrar\s+pide\s+c[óo]digo(?:\s+cuando\s+(.+))?", t2):
+                if self.codigo_entrada:
+                    raise ErrorPacto(f'línea {n2}: "entrar pide código" ya está en la línea {self.codigo_entrada[1]}')
+                self.codigo_entrada = (m2.group(1), n2, nombre)
+                ultima = None
+            elif m2 := re.fullmatch(r"el\s+c[óo]digo\s+de\s+entrada\s+vence\s+en\s+(\d+)\s+minutos?", t2):
+                if not 1 <= int(m2.group(1)) <= 60:
+                    raise ErrorPacto(f'línea {n2}: el código de entrada vence entre 1 y 60 minutos')
+                self.codigo_minutos = int(m2.group(1))
+                ultima = None
+            elif m2 := re.fullmatch(r"enviar\s+c[óo]digos\s+de\s+entrada\s+a\s+([A-Z][A-Z0-9_]*)", t2):
+                self.codigo_envio = (m2.group(1), n2)
                 ultima = None
             elif t2.startswith("avisar "):
                 self.reglas_de_aviso.append(self._aviso(nombre, n2, t2[len("avisar "):].strip()))
@@ -5824,7 +5850,7 @@ class Pacto:
                 filas = []
         else:
             filas = [(e["id"], e["variable"], e["estado"], e["intentos"], e["error"], e["creado"], e["cuerpo"])
-                     for e in self._salidas]
+                     for e in self._salidas if "vence" not in e]  # los códigos de entrada no se muestran
         if not filas:
             print("No hay envíos pendientes ni fallidos.")
             return
@@ -6240,6 +6266,7 @@ class Pacto:
             "avisos": [{"aviso": texto, "archivo": getattr(linea, "archivo", None), "linea": int(linea)}
                        for linea, texto in self.avisos],
             "envios": {t: v for t, (v, _, _) in self.envios.items()},
+            "codigo_de_entrada": {"minutos": self.codigo_minutos} if self.codigo_entrada else None,
         }
 
     def esquema_editor(self):
@@ -6720,6 +6747,34 @@ class Pacto:
                 except ErrorPacto:
                     return x
         return None
+
+    def pide_codigo(self, nombre):
+        """Si ese usuario, con la clave buena, todavía necesita el código de entrada
+        ("entrar pide código cuando ..."). Una condición que no se puede evaluar pide el código."""
+        o = self.hechos.get(nombre)
+        if not self.codigo_entrada or o is None:
+            return False
+        condicion, linea, _ = self.codigo_entrada
+        if condicion is None:
+            return True
+        try:
+            return bool(self.evaluar(condicion, linea, {o._tipo: o, "actor": o}))
+        except ErrorPacto:
+            return True
+
+    def enviar_codigo_de_entrada(self, nombre, codigo, vence):
+        """Pone el código en la bandeja de salida, hacia "enviar códigos de entrada a VARIABLE".
+        Solo en este proceso: el código nunca se guarda en la base, y si no sale antes de vencer
+        se descarta (el enviador del servidor)."""
+        ident = uuid.uuid4().hex
+        self._n_salida = max(getattr(self, "_n_salida", 0) + 1, time.time_ns() // 1000)
+        momento = dt.datetime.fromtimestamp(vence).isoformat(timespec="seconds")
+        cuerpo = json.dumps({"id": ident, "codigo_de_entrada": {"codigo": codigo, "minutos": self.codigo_minutos,
+                                                                  "vence": momento},
+                             "para": self.hecho_json(nombre)}, ensure_ascii=False, default=str)
+        self._salidas.append({"id": ident, "orden": self._n_salida, "variable": self.codigo_envio[0],
+                              "cuerpo": cuerpo, "intentos": 0, "proximo": time.time(), "estado": "pendiente",
+                              "error": None, "creado": _ahora(), "vence": vence})
 
     def no_puede_entrar(self, nombre):
         """El mensaje de por qué ese usuario no puede entrar, o None."""
@@ -8505,6 +8560,11 @@ class Pacto:
             print("\nConsecuencias (se aplican solas, en la misma orden):")
             print(tabla([(f"{x.tipo}.{x.dato}", f"pasa a {x.texto_valor()} {x.texto_cuando()}")
                           for x in self.consecuencias]))
+        if self.codigo_entrada:
+            cuando = f" cuando {self.codigo_entrada[0]}" if self.codigo_entrada[0] else ""
+            variable = self.codigo_envio[0]
+            print(f"\nCódigo al entrar{cuando}: vence en {self.codigo_minutos} min y se envía a {variable}"
+                  + ("" if os.environ.get(variable) else "  (la variable no está puesta)"))
         if self.envios:
             print("\nEnvíos de avisos (los manda el servidor, con reintentos; \"salidas\" muestra lo pendiente):")
             print(tabla([(f"avisos de {t}", f"a {v}" + ("" if os.environ.get(v) else "  (la variable no está puesta)"))
@@ -8629,6 +8689,7 @@ DURACION_PASE = 12 * 3600
 INTENTOS_MAXIMOS = 5
 ESPERA_TRAS_FALLOS = 60
 INTENTOS_POR_DIRECCION = 20
+INTENTOS_DE_CODIGO = 5     # fallos que anulan un código de entrada
 TIEMPO_DE_ESPERA = 30
 RELOJ = 60                 # lo más que duerme el reloj del servidor entre dos miradas (segundos)
 DESCUBRIR_CADA = 24 * 3600  # cada cuánto el servidor busca reglas nuevas en los datos (con "siempre descubrir")
@@ -8674,6 +8735,8 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
     boletos = {}   # boleto -> (llave, vence): abre las novedades una vez, sin poner el pase en la dirección
     fallos = {}    # (usuario existente, dirección) -> (intentos fallidos, bloqueado hasta, último fallo)
     fallos_dir = {}  # dirección -> (intentos fallidos, bloqueado hasta, último fallo)
+    retos = {}     # reto -> (usuario, huella de su clave, huella del código, vence, fallos): entrar con código
+    sal_retos = secrets.token_bytes(32)  # los códigos se guardan como HMAC con esta sal, solo en este proceso
     detras_de_proxy = os.environ.get("PACTO_DETRAS_DE_PROXY") == "1"
     espera = float(os.environ.get("PACTO_TIEMPO_DE_ESPERA") or TIEMPO_DE_ESPERA)
     # Tope de conexiones: en todo el servidor (al aceptarlas) y por dirección (con su pedido leído)
@@ -8706,6 +8769,8 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
             p.borrar_pases_vencidos(ahora)
         for boleto in [b for b, (_, vence) in boletos.items() if vence < ahora]:
             del boletos[boleto]
+        for reto in [r for r, x in retos.items() if x[3] < ahora]:
+            del retos[reto]
         for registro in (fallos, fallos_dir):
             for clave in [c for c, (_, hasta, ultimo) in registro.items()
                           if hasta < ahora and ahora - ultimo > ESPERA_TRAS_FALLOS]:
@@ -8771,6 +8836,9 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
         if guardar and con_claves:
             p.guardar_avisos(guardar, {ll: buzones[ll][0][0] for ll, _, _ in guardar})
 
+    def huella_del_codigo(reto, codigo):
+        return hmac.new(sal_retos, f"{reto}:{codigo}".encode(), hashlib.sha256).digest()
+
     def llave_de(cabecera):
         """La llave del pase de "Authorization: Bearer <pase>" ("" sin claves; None sin pase)."""
         if not con_claves:
@@ -8807,6 +8875,8 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
         escala = float(os.environ.get("PACTO_SALIDAS_ESCALA") or 1)  # las pruebas acortan las esperas
         while True:
             with candado:
+                for e in [e for e in p._salidas if e.get("vence", time.time() + 1) < time.time()]:
+                    p._salidas.remove(e)  # un código de entrada que no salió a tiempo ya no sirve
                 primeros = {}
                 for e in p._salidas:
                     if e["estado"] == "pendiente" and e["variable"] not in primeros:
@@ -9250,6 +9320,8 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
             pedido = self._leer_json()
             if pedido is None:
                 return
+            if isinstance(pedido, dict) and "reto" in pedido:
+                return self._entrar_con_codigo(pedido)
             usuario, clave = pedido.get("usuario"), pedido.get("clave")
             if not isinstance(usuario, str) or not isinstance(clave, str) or not usuario or not clave:
                 return self._error(400, 'faltan "usuario" y "clave"')
@@ -9268,6 +9340,47 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
             fallos.pop((usuario, direccion), None)
             if motivo := p.no_puede_entrar(usuario):  # la clave es buena, pero una regla no lo deja
                 return self._error(403, motivo)
+            if p.pide_codigo(usuario):  # "entrar pide código": el pase llega después, con el código
+                codigo = f"{secrets.randbelow(10 ** 6):06d}"
+                reto = secrets.token_urlsafe(24)
+                vence = ahora + 60 * p.codigo_minutos
+                retos[reto] = (usuario, p.huella_de(usuario), huella_del_codigo(reto, codigo), vence, 0)
+                p.enviar_codigo_de_entrada(usuario, codigo, vence)
+                despertar.set()
+                return self._responder(200, {"codigo": True, "reto": reto, "vence": 60 * p.codigo_minutos})
+            self._dar_pase(usuario, ahora)
+
+        def _entrar_con_codigo(self, pedido):
+            """POST /api/entrar {reto, codigo}: el segundo paso. El código vale una vez, hasta que vence,
+            y INTENTOS_DE_CODIGO fallos lo anulan."""
+            reto, codigo = pedido.get("reto"), pedido.get("codigo")
+            if not isinstance(reto, str) or not isinstance(codigo, str) or not reto or not codigo:
+                return self._error(400, 'faltan "reto" y "codigo"')
+            ahora = time.time()
+            limpiar(ahora)
+            direccion = self._direccion()
+            if falta := bloqueado(fallos_dir, direccion, ahora):
+                return self._error(429, f"demasiados intentos: espera {int(falta) + 1} segundos")
+            dato = retos.get(reto)
+            if dato is None:
+                anotar_fallo(fallos_dir, direccion, INTENTOS_POR_DIRECCION, ahora)
+                return self._error(401, "el código venció o ya no vale: entra otra vez con tu clave")
+            usuario, huella, esperado, vence, intentos = dato
+            if not hmac.compare_digest(esperado, huella_del_codigo(reto, codigo.strip())):
+                anotar_fallo(fallos_dir, direccion, INTENTOS_POR_DIRECCION, ahora)
+                if intentos + 1 >= INTENTOS_DE_CODIGO:
+                    del retos[reto]
+                    return self._error(401, "código incorrecto: se anuló, entra otra vez con tu clave")
+                retos[reto] = (usuario, huella, esperado, vence, intentos + 1)
+                return self._error(401, "código incorrecto")
+            del retos[reto]
+            if p.huella_de(usuario) != huella:  # la clave cambió mientras tanto
+                return self._error(401, "usuario o clave incorrectos")
+            if motivo := p.no_puede_entrar(usuario):
+                return self._error(403, motivo)
+            self._dar_pase(usuario, ahora)
+
+        def _dar_pase(self, usuario, ahora):
             pase = secrets.token_urlsafe(32)
             llave = p.llave_de_pase(pase)
             sesiones[llave] = (usuario, p.huella_de(usuario), ahora + DURACION_PASE)
@@ -9342,9 +9455,10 @@ def servir(p, archivo, anfitrion, puerto, estaticos=None, origen=None):
         threading.Thread(target=reloj_del_servidor, daemon=True).start()
     if con_claves and any(x.accion == ("descubrir", None) for x in p.permisos):
         threading.Thread(target=descubridor, daemon=True).start()
-    if p.envios or p._salidas:
+    if p.envios or p._salidas or p.codigo_entrada:
         p.cargar_salidas()
-        for variable in sorted({v for v, _, _ in p.envios.values()}):
+        variables = {v for v, _, _ in p.envios.values()} | ({p.codigo_envio[0]} if p.codigo_envio else set())
+        for variable in sorted(variables):
             if not os.environ.get(variable):
                 print(f"Aviso: la variable {variable} no está puesta: sus envíos quedan pendientes hasta que la "
                       f"pongas y reinicies.", flush=True)
